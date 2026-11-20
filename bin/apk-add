@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Store a downloaded app under apks/<app>/<version>/ after checking its signing cert.
+# Usage: bin/apk-add <file.apk|.apkm|.xapk|.apks> [--copy] [--force]
+# Sources: APKMirror (.apkm), Uptodown (.xapk/.apk) or Google Play (bin/apk-fetch). Nothing else.
+source "$(dirname "$0")/lib/common.sh"
+
+file="" copy="" force=""
+for arg in "$@"; do
+    case "$arg" in
+        --copy) copy=1 ;;
+        --force) force=1 ;;
+        -*) die "unknown option $arg" ;;
+        *) file="$arg" ;;
+    esac
+done
+[[ -f "$file" ]] || die "usage: bin/apk-add <file> [--copy] [--force]"
+
+mkdir -p "$WORK"
+tmp="$(mktemp -d "$WORK/apk-add.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+
+eval "$(apk_py info "$file" --aapt2 "$(build_tool aapt2)" --tmp "$tmp/base.apk")"
+slug="$(slug_for_package "$package")" ||
+    die "no app uses $package yet. Add one: bin/new-app <slug> \"<Name>\" $package"
+
+apk_py extract-base "$file" "$tmp/base.apk"
+certs="$("$(build_tool apksigner)" verify --print-certs "$tmp/base.apk" 2>/dev/null)" ||
+    die "base APK signature does not verify: corrupted or tampered file"
+# build-tools 36 prints "Signer #1 certificate ...", 37 "V3.0 Signer: certificate ..." (one line per scheme).
+digest="$(sed -En 's/^(Signer #1|V[0-9.]+ Signer:) certificate SHA-256 digest: //p' <<<"$certs" | head -1)"
+constants="$(app_constants "$slug")"
+
+case "$(apk_py pin "$constants" "$digest")" in
+    match) note "signing cert matches the one pinned for $slug" ;;
+    pinned) note "first $slug APK: pinned signing cert $digest in ${constants#"$ROOT"/}" ;;
+    mismatch)
+        [[ -n "$force" ]] || die "signing cert $digest is not the one pinned in ${constants#"$ROOT"/}. Wrong or tampered file? (--force stores it anyway)"
+        note "storing despite cert mismatch (--force)" ;;
+    *) note "${constants#"$ROOT"/} has no 'signatures = null,' line to fill; cert is $digest" ;;
+esac
+
+dest="$APKS/$slug/$version"
+mkdir -p "$dest"
+if [[ "$(cd "$(dirname "$file")" && pwd)" == "$dest" ]]; then
+    note "already stored there"
+elif [[ -n "$copy" ]]; then
+    cp "$file" "$dest/"
+else
+    mv "$file" "$dest/"
+fi
+stored="$dest/$(basename "$file")"
+note "$package $version ($version_code) stored as apks/$slug/$version/$(basename "$file")"
+note "variant: $(apk_py variant "$stored")"
+# React Native apps: the Hermes patches only run on the bundle whose SHA-256 Hermes.kt pins.
+if hermes="$(apk_py hermes-sha "$stored")"; then
+    read -r bundle_sha bytecode <<<"$hermes"
+    note "React Native bundle SHA-256: $bundle_sha (Hermes bytecode v$bytecode)"
+    hermes_kt="$PATCHES_SRC/$slug/shared/Hermes.kt"
+    if [[ -f "$hermes_kt" ]] && ! grep -q "\"$bundle_sha\"" "$hermes_kt"; then
+        note "Hermes.kt pins another bundle: bin/hermes-pin $slug $version updates it, bin/bump $slug $version shows what still matches"
+    elif [[ -f "$hermes_kt" ]]; then
+        note "matches the bundle Hermes.kt pins"
+    fi
+fi
+(( $(app_inputs "$slug" "$version" | wc -l) > 1 )) &&
+    note "several variants of $version are stored; bin/patch --abi=... picks one (emulator installs take x86_64 by themselves)"
+grep -q "\"$version\"" "$constants" ||
+    note "Constants.kt targets don't list $version yet: update them once patches are tested on it"
